@@ -1,0 +1,8 @@
+profiles.json
+*.local.json
+.env
+*.db*
+*.sqlite*
+__pycache__/
+*.pyc
+.venv/

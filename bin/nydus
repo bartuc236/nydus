@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+import argparse
+import curses as c
+import os
+import shutil
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import NamedTuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from profiles import settings, database
+
+SIGNATURE = 'Overseer watches. Nydus connects. Karax remembers.  Power overwhelming.'
+FLEET = 'Still missing part of the fleet? Warp them all in:\nhttps://github.com/bartuc236#the-fleet'
+
+
+class Session(NamedTuple):
+    profile: int
+    id: str
+    directory: str
+    title: str
+    parent: str | None
+    updated: int
+
+
+def load(config):
+    rows = []
+    errors = []
+    for i, profile in enumerate(config):
+        try:
+            with database(profile) as db:
+                result = db.execute('SELECT id, directory, title, parent_id, time_updated FROM session')
+                rows.extend(Session(i, *row) for row in result.fetchall())
+        except ValueError as exc:
+            errors.append(str(exc))
+    if len(errors) == len(config):
+        raise ValueError('; '.join(errors))
+    rows.sort(key=lambda s: (-s.updated, s.profile, s.id))
+    return rows, errors
+
+
+def target(profile, session, api):
+    command = profile.get('api_launcher' if api else 'launcher')
+    if not command:
+        raise ValueError('No API launcher for this profile')
+    executable = shutil.which(os.path.expanduser(command))
+    if not executable:
+        raise ValueError(f'Launcher not found: {command}')
+    directory = Path(session.directory)
+    if not directory.is_absolute() or not directory.is_dir():
+        raise ValueError(f'Directory unavailable: {directory}')
+    return directory, [os.path.abspath(executable), '--session', session.id]
+
+
+def palette(config):
+    colors = [0] * len(config)
+    if c.has_colors():
+        background = c.COLOR_BLACK
+        try:
+            c.use_default_colors()
+            background = -1
+        except c.error:
+            pass
+        options = ['cyan', 'green', 'yellow', 'magenta', 'blue', 'red', 'white']
+        for i, p in enumerate(config):
+            color = p.get('color', '').lower()
+            index = options.index(color) if color in options else i % len(options)
+            if index + 1 < c.COLOR_PAIRS and c.COLORS >= 8:
+                c.init_pair(index + 1, getattr(c, 'COLOR_' + options[index].upper()), background)
+                colors[i] = c.color_pair(index + 1)
+    return colors
+
+
+def choose(win, config, rows, errors, limit):
+    try:
+        c.curs_set(0)
+    except c.error:
+        pass
+    c.set_escdelay(40)
+    c.mouseinterval(0)
+    c.mousemask(c.ALL_MOUSE_EVENTS)
+    colors = palette(config)
+    names = [p['name'].upper() for p in config]
+    api_names = ', '.join(n for n, p in zip(names, config) if p.get('api_launcher'))
+    tabs = ['ALL', *names] if len(config) > 1 else ['ALL']
+    tab = pos = top = 0
+    query = notice = ''
+    children = False
+    while True:
+        h, w = win.getmaxyx()
+        win.erase()
+
+        def put(y, text, style=0, x=0, width=None):
+            safe = ''.join(ch if ch.isprintable() else ' ' for ch in text)
+            try:
+                win.addnstr(y, x, safe, min(width or w, w - x - 1), style)
+            except c.error:
+                pass  # Terminal resized during refresh.
+
+        if h < 10 or w < 40:
+            put(0, 'Resize to 40x10 or press Esc')
+            if win.get_wch() == '\x1b':
+                return
+            continue
+        matches = [s for s in rows if (not tab or s.profile == tab - 1)
+                   and (children or s.parent is None)
+                   and query.casefold() in (s.title + ' ' + s.directory).casefold()]
+        if h >= 14 and w >= len(SIGNATURE) + 2:
+            h -= 1
+            put(h, SIGNATURE, c.A_DIM, (w - len(SIGNATURE)) // 2)
+        first_row = 4
+        size = h - first_row - 4
+        total = len(matches)
+        if limit:
+            matches = matches[:limit]
+        pos = max(0, min(pos, len(matches) - 1))
+        top = max(0, min(top, pos, len(matches) - size), pos - size + 1)
+        visible = matches[top:top + size]
+        count = f'{len(matches)} of {total}'
+        state = 'ON' if children else 'OFF'
+        status = f' Profile: {tabs[tab]}   Sessions: {count}   Children: {state}'
+        if len(status) >= w:
+            status = f' {count}  Children: {state}  {tabs[tab]}'
+        put(0, ' NYDUS NETWORK', c.A_BOLD)
+        put(1, ' Search: ' + query[-(w-11):] + '_')
+        put(2, status, c.A_BOLD)
+        pw = min(max(8, *map(len, names)), w // 4)
+        dw = min(28, w // 4) if w >= 64 else 0
+        start = 15 + pw
+        put(first_row-1, '  UPDATED      ' + 'PROFILE'.ljust(pw+1) + ('DIRECTORY'.ljust(dw+1) if dw else '') + 'SESSION', c.A_DIM)
+        if not matches:
+            put(first_row, '  No matching sessions')
+        for y, s in enumerate(visible, first_row):
+            active = y - first_row + top == pos
+            style = c.A_REVERSE if active else 0
+            stamp = datetime.fromtimestamp(s.updated / 1000).strftime('%d/%m %H:%M')
+            put(y, ('> ' if active else '  ') + stamp, style)
+            put(y, names[s.profile], style | colors[s.profile] | c.A_BOLD, 15, pw)
+            if dw:
+                put(y, Path(s.directory).name or '/', style, start+1, dw)
+            title = ('[S] ' if s.parent is not None else '') + s.title
+            put(y, title, style, start+1+(dw+1 if dw else 0))
+        if matches:
+            put(h-4, ' ' + matches[pos].directory, c.A_DIM)
+        put(h-3, notice or '; '.join(errors), c.A_BOLD)
+        controls = ' Enter/Click Travel  Esc Exit'
+        if len(tabs) > 1:
+            controls += '  Tab Profile'
+        put(h-2, controls + '  Ctrl+T Toggle children  Up/Down Move')
+        if api_names:
+            hint = f' Ctrl+A: API for {api_names}'
+            if w > len(api_names) + 52:
+                hint = f' API mode: Select a {api_names} session and press Ctrl+A'
+            put(h-1, hint, c.A_BOLD)
+        key = win.get_wch()
+        notice = ''
+        if key == c.KEY_MOUSE:
+            try:
+                _, x, y, _, state = c.getmouse()
+            except c.error:
+                continue
+            if state & c.BUTTON4_PRESSED:
+                pos -= 3
+            elif state & getattr(c, 'BUTTON5_PRESSED', 0):
+                pos += 3
+            elif state & (c.BUTTON1_PRESSED | c.BUTTON1_CLICKED) and 0 <= y-first_row < len(visible):
+                pos = top + y-first_row
+                key = '\n'
+            else:
+                continue
+        if key in ('\n', '\r', c.KEY_ENTER, '\x01') and matches:
+            selected = matches[pos]
+            try:
+                return target(config[selected.profile], selected, key == '\x01')
+            except ValueError as exc:
+                notice = str(exc)
+        elif key == '\x1b':
+            return
+        elif key in (c.KEY_UP, c.KEY_DOWN, c.KEY_PPAGE, c.KEY_NPAGE):
+            pos += {c.KEY_UP: -1, c.KEY_DOWN: 1, c.KEY_PPAGE: -size, c.KEY_NPAGE: size}[key]
+        elif key == '\t':
+            tab = (tab + 1) % len(tabs)
+            pos = 0
+        elif key == '\x14':
+            children = not children
+            pos = 0
+        elif key in (c.KEY_BACKSPACE, '\x7f', '\b'):
+            query = query[:-1]
+            pos = 0
+        elif isinstance(key, str) and key.isprintable():
+            query += key
+            pos = 0
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Nydus Network: search and resume OpenCode sessions.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f'{SIGNATURE}\n\n{FLEET}')
+    parser.add_argument('--version', action='version', version='%(prog)s 0.1.0')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('-n', '--limit', type=int, metavar='N',
+                       help='override nydus_limit after filtering (default 50; 0 means all)')
+    group.add_argument('--all', dest='limit', action='store_const', const=0,
+                       help='show all matching sessions')
+    args = parser.parse_args()
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        parser.error('Run in an interactive terminal')
+    try:
+        config, limit = settings('nydus_limit', args.limit)
+        choice = c.wrapper(choose, config, *load(config), limit)
+        if choice:
+            directory, args = choice
+            os.chdir(directory)
+            os.environ['PWD'] = os.getcwd()
+            os.execv(args[0], args)
+    except (ValueError, RuntimeError, OSError, c.error) as exc:
+        parser.error(str(exc))
+    except KeyboardInterrupt:
+        return
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,8 @@
+{
+  "nydus_limit": 50,
+  "overseer_limit": 50,
+  "profiles": [
+    {"name":"Work", "database":"~/.local/share/work/opencode/opencode.db", "launcher":"work-code", "color":"cyan"},
+    {"name":"Lab", "database":"~/.local/share/lab/opencode/opencode.db", "launcher":"lab-code", "api_launcher":"lab-api", "color":"green"}
+  ]
+}
